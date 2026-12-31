@@ -1,16 +1,25 @@
 package drivers
 
 import (
+	"bytes"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
 )
 
+// BadgerDBDriver зберігає записи кешу в Badger на диску.
 type BadgerDBDriver struct {
-	db *badger.DB
+	db        *badger.DB
+	mu        sync.RWMutex // DropAll та Close потребують виключного доступу до БД.
+	stop      chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+	closeErr  error
 }
 
+// NewBadgerDBDriver відкриває базу даних і запускає періодичне очищення журналу.
 func NewBadgerDBDriver(dir string) (*BadgerDBDriver, error) {
 	opts := badger.DefaultOptions(dir)
 
@@ -19,7 +28,7 @@ func NewBadgerDBDriver(dir string) (*BadgerDBDriver, error) {
 		return nil, err
 	}
 
-	drv := &BadgerDBDriver{db: db}
+	drv := &BadgerDBDriver{db: db, stop: make(chan struct{}), done: make(chan struct{})}
 
 	// Одноразовий GC на старті — ігноруємо “no cleanup”.
 	if err := runVlogGC(db, 0.5); err != nil {
@@ -28,18 +37,29 @@ func NewBadgerDBDriver(dir string) (*BadgerDBDriver, error) {
 	}
 
 	// Періодичний GC у фоні.
-	go gcLoop(db, 0.5, 15*time.Minute)
+	go gcLoop(drv.stop, drv.done, 15*time.Minute, func() {
+		drv.mu.RLock()
+		defer drv.mu.RUnlock()
+		_ = runVlogGC(db, 0.5)
+	})
 
 	return drv, nil
 }
 
-func gcLoop(db *badger.DB, discard float64, period time.Duration) {
+func gcLoop(stop <-chan struct{}, done chan<- struct{}, period time.Duration, run func()) {
+	defer close(done)
 	t := time.NewTicker(period)
 	defer t.Stop()
-	for range t.C {
-		_ = runVlogGC(db, discard) // м’яко ігноруємо “no cleanup”
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			run()
+		}
 	}
 }
+
 func runVlogGC(db *badger.DB, discard float64) error {
 	for {
 		err := db.RunValueLogGC(discard)
@@ -57,7 +77,14 @@ func runVlogGC(db *badger.DB, discard float64) error {
 	}
 }
 
+// Get повертає копію значення.
 func (rt *BadgerDBDriver) Get(key []byte) (val []byte, exist bool, err error) {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if rt.db.IsClosed() {
+		return nil, false, badger.ErrDBClosed
+	}
+
 	err = rt.db.View(func(txn *badger.Txn) error {
 		item, e := txn.Get(key)
 		if e != nil {
@@ -75,7 +102,14 @@ func (rt *BadgerDBDriver) Get(key []byte) (val []byte, exist bool, err error) {
 	return
 }
 
+// Set записує значення та встановлює строк дії у секундах.
 func (rt *BadgerDBDriver) Set(key, value []byte, expiriesSecond int) error {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if rt.db.IsClosed() {
+		return badger.ErrDBClosed
+	}
+
 	return rt.db.Update(func(txn *badger.Txn) error {
 		e := badger.NewEntry(key, value)
 		if expiriesSecond > 0 {
@@ -85,7 +119,14 @@ func (rt *BadgerDBDriver) Set(key, value []byte, expiriesSecond int) error {
 	})
 }
 
+// Del видаляє запис за ключем.
 func (rt *BadgerDBDriver) Del(key []byte) error {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if rt.db.IsClosed() {
+		return badger.ErrDBClosed
+	}
+
 	return rt.db.Update(func(txn *badger.Txn) error {
 		err := txn.Delete(key)
 		if errors.Is(err, badger.ErrKeyNotFound) {
@@ -95,10 +136,67 @@ func (rt *BadgerDBDriver) Del(key []byte) error {
 	})
 }
 
+// Clear очікує завершення поточних операцій і видаляє всі записи.
 func (rt *BadgerDBDriver) Clear() error {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.db.IsClosed() {
+		return badger.ErrDBClosed
+	}
+
 	return rt.db.DropAll()
 }
 
+// Close зупиняє очищення журналу, чекає на завершення операцій та закриває базу.
 func (rt *BadgerDBDriver) Close() error {
-	return rt.db.Close()
+	rt.closeOnce.Do(func() {
+		close(rt.stop)
+		<-rt.done
+		rt.mu.Lock()
+		defer rt.mu.Unlock()
+		rt.closeErr = rt.db.Close()
+	})
+	return rt.closeErr
+}
+
+// CompareAndSwap звіряє поточне значення і записує нове в одній транзакції.
+func (rt *BadgerDBDriver) CompareAndSwap(key, expected, value []byte, ttl int) (bool, error) {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if rt.db.IsClosed() {
+		return false, badger.ErrDBClosed
+	}
+
+	matched := false
+	err := rt.db.Update(func(txn *badger.Txn) error {
+		item, err := txn.Get(key)
+		if errors.Is(err, badger.ErrKeyNotFound) {
+			if expected != nil {
+				return nil
+			}
+		} else if err != nil {
+			return err
+		} else {
+			if expected == nil {
+				return nil
+			}
+			err = item.Value(func(current []byte) error {
+				matched = bytes.Equal(current, expected)
+				return nil
+			})
+			if err != nil || !matched {
+				return err
+			}
+		}
+		matched = true
+		entry := badger.NewEntry(key, value)
+		if ttl > 0 {
+			entry = entry.WithTTL(time.Duration(ttl) * time.Second)
+		}
+		return txn.SetEntry(entry)
+	})
+	if errors.Is(err, badger.ErrConflict) {
+		return false, nil
+	}
+	return matched && err == nil, err
 }

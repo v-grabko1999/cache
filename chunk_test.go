@@ -281,7 +281,7 @@ func testChunkConflictCAS(t *testing.T, c *cache.Cache) {
 		t.Fatalf("A.SaveChanges(): %v", err)
 	}
 
-	// B (зі старим baseVersion) намагається комітнути — має отримати конфлікт
+	// B (зі старою версією) намагається комітнути — має отримати конфлікт
 	if err := b.Set([]byte("k"), testObj{A: 2, B: "B"}); err != nil {
 		t.Fatalf("B.Set(): %v", err)
 	}
@@ -312,13 +312,16 @@ func testChunkTTLExpires(t *testing.T, c *cache.Cache) {
 
 	time.Sleep(2 * time.Second)
 
-	// Після TTL обидва ключі (payload+versionKey) можуть зникнути.
-	// Chunk() має піднятися як “порожній” (або перевстановити versionKey).
+	// Після TTL новий snapshot починає нове покоління.
 	ch2, err := c.Chunk(chunkName, 1)
 	if err != nil {
 		t.Fatalf("Chunk() after ttl: %v", err)
 	}
 
+	ch.SetRaw([]byte("stale"), []byte("value"))
+	if err := ch.SaveChanges(); !errors.Is(err, cache.ErrChunkConflict) {
+		t.Fatalf("expired snapshot commit: %v", err)
+	}
 	var got testObj
 	exist, err := ch2.Get([]byte("k"), &got)
 	if err != nil {
